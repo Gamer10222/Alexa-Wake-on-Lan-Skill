@@ -107,3 +107,11 @@ Protokolle findest du in AWS (Region Irland) unter CloudWatch → Protokollgrupp
 - Nur dein Skill darf die AWS-Funktion über Alexa aufrufen; die Vorlage prüft dafür die Skill ID.
 - Das Zugriffstoken liegt verschlüsselt im Parameter Store. Das Client Secret steht als Umgebungsvariable in der Funktion und ist für jeden mit Leserechten in deinem AWS-Konto sichtbar.
 - Sichere das AWS-Konto mit Zwei-Faktor-Anmeldung und lege die Zugangsdaten im Passwortmanager ab.
+
+## KI-Hinweis
+
+Code und Dokumentation dieses Projekts wurden größtenteils mit KI erstellt (Perplexity Computer). Sie können Fehler enthalten. Prüfe den Code vor dem Einsatz und probiere ihn zuerst im Testlauf aus.
+
+## Lizenz
+
+[MIT](LICENSE)
