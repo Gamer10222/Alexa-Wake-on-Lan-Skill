@@ -1,0 +1,325 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Alexa Smart Home Skill - zwei PCs per Wake-on-LAN starten (Region eu-west-1 verwenden)
+
+Parameters:
+  SkillId:
+    Type: String
+    Description: Skill-ID aus der Alexa Developer Console (amzn1.ask.skill....)
+    AllowedPattern: '^amzn1\.ask\.skill\.[0-9a-fA-F-]+$'
+  AlexaClientId:
+    Type: String
+    Description: Alexa Client Id von der Seite PERMISSIONS (NICHT die von Login with Amazon)
+    MinLength: 10
+  AlexaClientSecret:
+    Type: String
+    NoEcho: true
+    Description: Alexa Client Secret von der Seite PERMISSIONS
+    MinLength: 10
+  Pc1Name:
+    Type: String
+    Default: Gaming Rechner
+    Description: Sprachname des ersten PCs
+    MinLength: 1
+  Pc1Mac:
+    Type: String
+    Description: MAC-Adresse des ersten PCs, z. B. AA-BB-CC-DD-EE-FF
+    AllowedPattern: '^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$'
+  Pc2Name:
+    Type: String
+    Default: Arbeitsrechner
+    Description: Sprachname des zweiten PCs
+    MinLength: 1
+  Pc2Mac:
+    Type: String
+    Description: MAC-Adresse des zweiten PCs, z. B. AA-BB-CC-DD-EE-FF
+    AllowedPattern: '^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$'
+
+Rules:
+  NurIrland:
+    Assertions:
+      - Assert: !Equals [!Ref "AWS::Region", eu-west-1]
+        AssertDescription: Bitte oben rechts die Region Europa (Irland) eu-west-1 einstellen.
+
+Resources:
+  SkillLogs:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      LogGroupName: /aws/lambda/alexa-wol
+      RetentionInDays: 14
+
+  SkillRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: alexa-wol
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/alexa-wol:*"
+              - Effect: Allow
+                Action: [ssm:GetParameter, ssm:PutParameter]
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/alexa-wol/refresh-token"
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:alexa-wol"
+
+  SkillFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: SkillLogs
+    Properties:
+      FunctionName: alexa-wol
+      Runtime: python3.14
+      Architectures: [arm64]
+      Handler: index.handler
+      Role: !GetAtt SkillRole.Arn
+      Timeout: 30
+      MemorySize: 256
+      Environment:
+        Variables:
+          ALEXA_CLIENT_ID: !Ref AlexaClientId
+          ALEXA_CLIENT_SECRET: !Ref AlexaClientSecret
+          TOKEN_PARAMETER: /alexa-wol/refresh-token
+          PC1_NAME: !Ref Pc1Name
+          PC1_MAC: !Ref Pc1Mac
+          PC2_NAME: !Ref Pc2Name
+          PC2_MAC: !Ref Pc2Mac
+      Code:
+        ZipFile: |
+          """Alexa Smart Home Skill: zwei PCs per Wake-on-LAN starten.
+
+          TurnOn -> DeferredResponse -> WakeUp an das Alexa Event Gateway.
+          Das Magic Packet sendet danach ein Echo im Heimnetz.
+          """
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import uuid
+          from datetime import datetime, timezone
+
+          import boto3
+
+          TOKEN_URL = "https://api.amazon.com/auth/o2/token"
+          GATEWAY_URL = "https://api.eu.amazonalexa.com/v3/events"
+          TOKEN_PARAMETER = os.environ["TOKEN_PARAMETER"]
+
+          DEVICES = {
+              f"wol-pc-{i}": {
+                  "name": os.environ[f"PC{i}_NAME"],
+                  "mac": os.environ[f"PC{i}_MAC"].upper().replace(":", "-"),
+              }
+              for i in (1, 2)
+          }
+
+          ssm = boto3.client("ssm")
+          lambda_client = boto3.client("lambda")
+          _cache = {"token": None, "expires": 0}
+
+
+          def handler(event, context):
+              if "wakeTask" in event:
+                  return wake(event["wakeTask"])
+
+              directive = event["directive"]
+              header = directive["header"]
+              key = (header["namespace"], header["name"])
+              print("Direktive:", *key)
+
+              if key == ("Alexa.Authorization", "AcceptGrant"):
+                  return accept_grant(directive)
+              if key == ("Alexa.Discovery", "Discover"):
+                  return discover()
+
+              endpoint_id = directive.get("endpoint", {}).get("endpointId")
+              if endpoint_id not in DEVICES:
+                  return error(directive, "NO_SUCH_ENDPOINT", "Unbekannter PC")
+
+              if key == ("Alexa.PowerController", "TurnOn"):
+                  lambda_client.invoke(
+                      FunctionName=context.function_name,
+                      InvocationType="Event",
+                      Payload=json.dumps({"wakeTask": {
+                          "endpointId": endpoint_id,
+                          "correlationToken": header["correlationToken"],
+                      }}).encode(),
+                  )
+                  return message("Alexa", "DeferredResponse",
+                                 correlation=header["correlationToken"],
+                                 payload={"estimatedDeferralInSeconds": 5})
+              if key == ("Alexa", "ReportState"):
+                  # Der Skill kann nicht pruefen, ob der PC laeuft, und meldet daher nichts.
+                  response = message("Alexa", "StateReport",
+                                     correlation=header.get("correlationToken"),
+                                     endpoint={"endpointId": endpoint_id})
+                  response["context"] = {"properties": []}
+                  return response
+              return error(directive, "INVALID_DIRECTIVE", "Dieser Skill kann PCs nur einschalten")
+
+
+          def message(namespace, name, correlation=None, endpoint=None, payload=None):
+              header = {"namespace": namespace, "name": name,
+                        "messageId": str(uuid.uuid4()), "payloadVersion": "3"}
+              if correlation:
+                  header["correlationToken"] = correlation
+              event = {"header": header, "payload": payload or {}}
+              if endpoint:
+                  event["endpoint"] = endpoint
+              return {"event": event}
+
+
+          def error(directive, kind, text):
+              endpoint_id = directive.get("endpoint", {}).get("endpointId")
+              return message("Alexa", "ErrorResponse",
+                             correlation=directive["header"].get("correlationToken"),
+                             endpoint={"endpointId": endpoint_id} if endpoint_id else None,
+                             payload={"type": kind, "message": text})
+
+
+          def discover():
+              endpoints = []
+              for endpoint_id, pc in DEVICES.items():
+                  endpoints.append({
+                      "endpointId": endpoint_id,
+                      "manufacturerName": "Eigenbau",
+                      "description": "PC per Wake-on-LAN",
+                      "friendlyName": pc["name"],
+                      "displayCategories": ["COMPUTER"],
+                      "cookie": {},
+                      "capabilities": [
+                          {"type": "AlexaInterface", "interface": "Alexa", "version": "3"},
+                          {"type": "AlexaInterface", "interface": "Alexa.WakeOnLANController",
+                           "version": "3", "properties": {},
+                           "configuration": {"MACAddresses": [pc["mac"]]}},
+                          {"type": "AlexaInterface", "interface": "Alexa.PowerController",
+                           "version": "3",
+                           "properties": {"supported": [{"name": "powerState"}],
+                                          "proactivelyReported": False,
+                                          "retrievable": False}},
+                      ],
+                  })
+              return message("Alexa.Discovery", "Discover.Response", payload={"endpoints": endpoints})
+
+
+          def accept_grant(directive):
+              try:
+                  request_token({"grant_type": "authorization_code",
+                                 "code": directive["payload"]["grant"]["code"]})
+                  return message("Alexa.Authorization", "AcceptGrant.Response")
+              except Exception as exc:
+                  print("AcceptGrant fehlgeschlagen:", describe(exc))
+                  return message("Alexa.Authorization", "ErrorResponse",
+                                 payload={"type": "ACCEPT_GRANT_FAILED",
+                                          "message": "Token konnte nicht geholt oder gespeichert werden"})
+
+
+          def request_token(fields):
+              """Holt ein Access Token und speichert ein neues Refresh Token verschluesselt."""
+              body = urllib.parse.urlencode({
+                  **fields,
+                  "client_id": os.environ["ALEXA_CLIENT_ID"],
+                  "client_secret": os.environ["ALEXA_CLIENT_SECRET"],
+              }).encode()
+              request = urllib.request.Request(TOKEN_URL, data=body, headers={
+                  "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"})
+              with urllib.request.urlopen(request, timeout=5) as response:
+                  data = json.load(response)
+              new_refresh = data.get("refresh_token")
+              if new_refresh and new_refresh != fields.get("refresh_token"):
+                  ssm.put_parameter(Name=TOKEN_PARAMETER, Value=new_refresh,
+                                    Type="SecureString", Overwrite=True)
+              _cache.update(token=data["access_token"],
+                            expires=time.time() + int(data.get("expires_in", 3600)) - 120)
+              return data["access_token"]
+
+
+          def access_token(force=False):
+              if not force and _cache["token"] and time.time() < _cache["expires"]:
+                  return _cache["token"]
+              stored = ssm.get_parameter(Name=TOKEN_PARAMETER, WithDecryption=True)
+              return request_token({"grant_type": "refresh_token",
+                                    "refresh_token": stored["Parameter"]["Value"]})
+
+
+          def describe(exc):
+              if isinstance(exc, urllib.error.HTTPError):
+                  return f"HTTP {exc.code}: {exc.read().decode(errors='replace')[:500]}"
+              return f"{type(exc).__name__}: {exc}"
+
+
+          def send(event):
+              """Sendet an das Event Gateway; bei 401 mit neuem Token, bei 429/5xx erneut."""
+              refresh = False
+              for attempt in range(3):
+                  token = access_token(force=refresh)
+                  event["event"]["endpoint"]["scope"] = {"type": "BearerToken", "token": token}
+                  request = urllib.request.Request(GATEWAY_URL, data=json.dumps(event).encode(), headers={
+                      "Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+                  try:
+                      with urllib.request.urlopen(request, timeout=5) as response:
+                          print(event["event"]["header"]["name"], "gesendet: HTTP", response.status)
+                          return
+                  except urllib.error.HTTPError as exc:
+                      refresh = exc.code == 401
+                      if attempt == 2 or not (refresh or exc.code == 429 or exc.code >= 500):
+                          raise
+                      time.sleep(1)
+
+
+          def power_state(value):
+              return {"properties": [{
+                  "namespace": "Alexa.PowerController", "name": "powerState", "value": value,
+                  "timeOfSample": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.00Z"),
+                  "uncertaintyInMilliseconds": 500}]}
+
+
+          def wake(task):
+              endpoint_id, correlation = task["endpointId"], task["correlationToken"]
+              try:
+                  event = message("Alexa.WakeOnLANController", "WakeUp", correlation,
+                                  {"endpointId": endpoint_id})
+                  event["context"] = power_state("OFF")
+                  send(event)
+                  event = message("Alexa", "Response", correlation, {"endpointId": endpoint_id})
+                  event["context"] = power_state("ON")
+                  send(event)
+              except Exception as exc:
+                  print("Wecken fehlgeschlagen:", describe(exc))
+                  try:
+                      send(message("Alexa", "ErrorResponse", correlation, {"endpointId": endpoint_id},
+                                   {"type": "ENDPOINT_UNREACHABLE", "message": "WakeUp fehlgeschlagen"}))
+                  except Exception as second:
+                      print("Fehlermeldung an Alexa fehlgeschlagen:", describe(second))
+
+  # Keine automatischen Wiederholungen: sonst koennte ein PC Minuten spaeter unerwartet starten.
+  SkillAsyncConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref SkillFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 0
+      MaximumEventAgeInSeconds: 60
+
+  AlexaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt SkillFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: alexa-connectedhome.amazon.com
+      EventSourceToken: !Ref SkillId
+
+Outputs:
+  LambdaArn:
+    Description: Diese ARN in der Alexa Developer Console als Endpoint eintragen
+    Value: !GetAtt SkillFunction.Arn
